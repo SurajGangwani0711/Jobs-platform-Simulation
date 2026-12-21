@@ -1,0 +1,245 @@
+name: Deploy ECS EC2
+
+# Manual only: run from Actions -> Deploy ECS EC2 -> Run workflow
+# (requires AWS_ROLE_ARN and related repository variables to be configured).
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_platform:
+        description: 'Redeploy data plane (MySQL, Mongo, Redis, Kafka, MinIO)'
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # GitHub "Variables" values often contain pasted CR/LF; that breaks AWS_REGION (boto) and GITHUB_OUTPUT.
+      - name: Normalize repository variables
+        run: |
+          set -euo pipefail
+          _trim() { printf '%s' "$1" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'; }
+          {
+            echo "AWS_REGION=$(_trim "${{ vars.AWS_REGION }}")"
+            echo "AWS_ROLE_ARN=$(_trim "${{ vars.AWS_ROLE_ARN }}")"
+            echo "ECS_CLUSTER=$(_trim "${{ vars.ECS_CLUSTER }}")"
+            echo "APP_HOST=$(_trim "${{ vars.APP_HOST }}")"
+            echo "ECS_HOST_PRIVATE_IP=$(_trim "${{ vars.ECS_HOST_PRIVATE_IP }}")"
+            echo "ECR_FRONTEND_REPOSITORY=$(_trim "${{ vars.ECR_FRONTEND_REPOSITORY }}")"
+            echo "ECR_MYSQL_REPOSITORY=$(_trim "${{ vars.ECR_MYSQL_REPOSITORY }}")"
+            echo "ECR_MONGO_REPOSITORY=$(_trim "${{ vars.ECR_MONGO_REPOSITORY }}")"
+            echo "ECR_KAFKA_VIEWER_REPOSITORY=$(_trim "${{ vars.ECR_KAFKA_VIEWER_REPOSITORY }}")"
+            echo "REACT_APP_API_BASE=$(_trim "${{ vars.REACT_APP_API_BASE }}")"
+            echo "REACT_APP_AUTH_URL=$(_trim "${{ vars.REACT_APP_AUTH_URL }}")"
+            echo "REACT_APP_MEMBER_URL=$(_trim "${{ vars.REACT_APP_MEMBER_URL }}")"
+            echo "REACT_APP_RECRUITER_URL=$(_trim "${{ vars.REACT_APP_RECRUITER_URL }}")"
+            echo "REACT_APP_JOB_URL=$(_trim "${{ vars.REACT_APP_JOB_URL }}")"
+            echo "REACT_APP_APP_URL=$(_trim "${{ vars.REACT_APP_APP_URL }}")"
+            echo "REACT_APP_MSG_URL=$(_trim "${{ vars.REACT_APP_MSG_URL }}")"
+            echo "REACT_APP_ANALYTICS_URL=$(_trim "${{ vars.REACT_APP_ANALYTICS_URL }}")"
+            echo "REACT_APP_AI_URL=$(_trim "${{ vars.REACT_APP_AI_URL }}")"
+          } >> "$GITHUB_ENV"
+          phs="$(_trim "${{ vars.PUBLIC_HTTP_SCHEME }}")"
+          if [[ -n "$phs" ]]; then echo "PUBLIC_HTTP_SCHEME=$phs" >> "$GITHUB_ENV"; fi
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Path filters
+        uses: dorny/paths-filter@v3
+        id: paths
+        with:
+          filters: |
+            workflow_deploy:
+              - '.github/workflows/deploy-ecs-ec2.yml'
+            render_code:
+              - 'infra/ecs-ec2/render_taskdefs.py'
+            deploy_code:
+              - 'infra/ecs-ec2/deploy_services.py'
+            taskdef:
+              - 'infra/ecs-ec2/ecs-taskdef.template.json'
+            platform_data:
+              - 'infra/mysql/**'
+              - 'infra/mongo/**'
+              - 'infra/ecs-ec2/Dockerfile.mysql'
+              - 'infra/ecs-ec2/Dockerfile.mongo'
+              - 'kafka_topics_viewer/**'
+            backend_shared:
+              - 'backend/requirements.txt'
+              - 'backend/Dockerfile'
+              - 'backend/services/shared/**'
+            auth:
+              - 'backend/services/auth_service/**'
+            member:
+              - 'backend/services/member_profile_service/**'
+            recruiter:
+              - 'backend/services/recruiter_company_service/**'
+            jobs:
+              - 'backend/services/jobs_service/**'
+            applications:
+              - 'backend/services/applications_service/**'
+            messaging:
+              - 'backend/services/messaging_connections_service/**'
+            analytics:
+              - 'backend/services/analytics_service/**'
+            ai:
+              - 'backend/services/ai_orchestrator_service/**'
+            frontend:
+              - 'frontend/**'
+
+      - name: Pick deploy selection
+        id: pick
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            if [[ "${{ inputs.deploy_platform }}" == "true" ]]; then
+              echo "selection=ALL_WITH_PLATFORM" >> "$GITHUB_OUTPUT"
+            else
+              echo "selection=ALL_APPS" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
+          # Template or renderer changes can alter every task definition — roll all apps + frontend.
+          # Same when this workflow file changes (path filter did not include it before).
+          if [[ "${{ steps.paths.outputs.taskdef }}" == "true" || "${{ steps.paths.outputs.render_code }}" == "true" || "${{ steps.paths.outputs.workflow_deploy }}" == "true" ]]; then
+            echo "selection=ALL_APPS" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          add_svc() {
+            local n="$1" x
+            for x in "${svc[@]+"${svc[@]}"}"; do [[ "$x" == "$n" ]] && return; done
+            svc+=("$n")
+          }
+          svc=()
+          # Shared backend code (Dockerfile / requirements / services/shared): rebuild all backend ECR images
+          # and roll every backend ECS service (not frontend unless frontend/** also matched).
+          if [[ "${{ steps.paths.outputs.backend_shared }}" == "true" ]]; then
+            add_svc jobs-platform-auth
+            add_svc jobs-platform-member-profile
+            add_svc jobs-platform-recruiter-company
+            add_svc jobs-platform-jobs
+            add_svc jobs-platform-applications
+            add_svc jobs-platform-messaging-connections
+            add_svc jobs-platform-analytics
+            add_svc jobs-platform-ai-orchestrator
+          fi
+          if [[ "${{ steps.paths.outputs.platform_data }}" == "true" ]]; then add_svc jobs-platform-data; fi
+          if [[ "${{ steps.paths.outputs.auth }}" == "true" ]]; then add_svc jobs-platform-auth; fi
+          if [[ "${{ steps.paths.outputs.member }}" == "true" ]]; then add_svc jobs-platform-member-profile; fi
+          if [[ "${{ steps.paths.outputs.recruiter }}" == "true" ]]; then add_svc jobs-platform-recruiter-company; fi
+          if [[ "${{ steps.paths.outputs.jobs }}" == "true" ]]; then add_svc jobs-platform-jobs; fi
+          if [[ "${{ steps.paths.outputs.applications }}" == "true" ]]; then add_svc jobs-platform-applications; fi
+          if [[ "${{ steps.paths.outputs.messaging }}" == "true" ]]; then add_svc jobs-platform-messaging-connections; fi
+          if [[ "${{ steps.paths.outputs.analytics }}" == "true" ]]; then add_svc jobs-platform-analytics; fi
+          if [[ "${{ steps.paths.outputs.ai }}" == "true" ]]; then add_svc jobs-platform-ai-orchestrator; fi
+          if [[ "${{ steps.paths.outputs.frontend }}" == "true" ]]; then add_svc jobs-platform-frontend; fi
+          # deploy_services.py-only edits do not change task definitions or images — no ECS rollout.
+          if [[ ${#svc[@]} -eq 0 ]]; then
+            echo "No deployable paths in this push; skipping image build and ECS deploy."
+            exit 0
+          fi
+          IFS=,
+          echo "selection=${svc[*]}" >> "$GITHUB_OUTPUT"
+
+      - name: Login to Amazon ECR
+        if: steps.pick.outputs.selection != ''
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build metadata
+        if: steps.pick.outputs.selection != ''
+        id: meta
+        run: |
+          set -euo pipefail
+          _trim() { printf '%s' "$1" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'; }
+          IMAGE_TAG="${GITHUB_SHA}"
+          REG="$(_trim "${{ steps.login-ecr.outputs.registry }}")"
+          echo "tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "frontend=${REG}/${ECR_FRONTEND_REPOSITORY}:${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "mysql=${REG}/${ECR_MYSQL_REPOSITORY}:${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "mongo=${REG}/${ECR_MONGO_REPOSITORY}:${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+          KV_REPO="${ECR_KAFKA_VIEWER_REPOSITORY:-jobs-platform/kafka-topics-viewer}"
+          echo "kafka_viewer=${REG}/${KV_REPO}:${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push images
+        if: steps.pick.outputs.selection != ''
+        run: |
+          set -euo pipefail
+          _trim() { printf '%s' "$1" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'; }
+          REG="$(_trim "${{ steps.login-ecr.outputs.registry }}")"
+          TAG="${{ steps.meta.outputs.tag }}"
+          FRONT="${ECR_FRONTEND_REPOSITORY}"
+          MYSQLR="${ECR_MYSQL_REPOSITORY}"
+          MONGOR="${ECR_MONGO_REPOSITORY}"
+          KV_REPO="${ECR_KAFKA_VIEWER_REPOSITORY:-jobs-platform/kafka-topics-viewer}"
+          API_BASE="${REACT_APP_API_BASE:-}"
+          AUTH_URL="${REACT_APP_AUTH_URL:-$API_BASE}"
+          MEMBER_URL="${REACT_APP_MEMBER_URL:-$API_BASE}"
+          RECRUITER_URL="${REACT_APP_RECRUITER_URL:-$API_BASE}"
+          JOB_URL="${REACT_APP_JOB_URL:-$API_BASE}"
+          APP_URL="${REACT_APP_APP_URL:-$API_BASE}"
+          MSG_URL="${REACT_APP_MSG_URL:-$API_BASE}"
+          ANALYTICS_URL="${REACT_APP_ANALYTICS_URL:-$API_BASE}"
+          AI_URL="${REACT_APP_AI_URL:-$API_BASE}"
+          for target in auth_service recruiter_company_service member_profile_service jobs_service applications_service messaging_connections_service analytics_service ai_orchestrator_service; do
+            docker build --target "$target" -t "${REG}/jobs-platform/${target}:${TAG}" ./backend
+            docker push "${REG}/jobs-platform/${target}:${TAG}"
+          done
+          docker build \
+            --build-arg REACT_APP_AUTH_URL="${AUTH_URL}" \
+            --build-arg REACT_APP_MEMBER_URL="${MEMBER_URL}" \
+            --build-arg REACT_APP_RECRUITER_URL="${RECRUITER_URL}" \
+            --build-arg REACT_APP_JOB_URL="${JOB_URL}" \
+            --build-arg REACT_APP_APP_URL="${APP_URL}" \
+            --build-arg REACT_APP_MSG_URL="${MSG_URL}" \
+            --build-arg REACT_APP_ANALYTICS_URL="${ANALYTICS_URL}" \
+            --build-arg REACT_APP_AI_URL="${AI_URL}" \
+            -t "${{ steps.meta.outputs.frontend }}" ./frontend
+          docker push "${{ steps.meta.outputs.frontend }}"
+          docker build -f infra/ecs-ec2/Dockerfile.mysql -t "${{ steps.meta.outputs.mysql }}" .
+          docker push "${{ steps.meta.outputs.mysql }}"
+          docker build -f infra/ecs-ec2/Dockerfile.mongo -t "${{ steps.meta.outputs.mongo }}" .
+          docker push "${{ steps.meta.outputs.mongo }}"
+          docker build -t "${{ steps.meta.outputs.kafka_viewer }}" ./kafka_topics_viewer
+          docker push "${{ steps.meta.outputs.kafka_viewer }}"
+          {
+            echo "FRONTEND_IMAGE=${REG}/${FRONT}:${TAG}"
+            echo "MYSQL_IMAGE=${REG}/${MYSQLR}:${TAG}"
+            echo "MONGO_IMAGE=${REG}/${MONGOR}:${TAG}"
+            echo "KAFKA_VIEWER_IMAGE=${REG}/${KV_REPO}:${TAG}"
+            echo "BACKEND_IMAGE_AUTH_SERVICE=${REG}/jobs-platform/auth_service:${TAG}"
+            echo "BACKEND_IMAGE_RECRUITER_COMPANY_SERVICE=${REG}/jobs-platform/recruiter_company_service:${TAG}"
+            echo "BACKEND_IMAGE_MEMBER_PROFILE_SERVICE=${REG}/jobs-platform/member_profile_service:${TAG}"
+            echo "BACKEND_IMAGE_JOBS_SERVICE=${REG}/jobs-platform/jobs_service:${TAG}"
+            echo "BACKEND_IMAGE_APPLICATIONS_SERVICE=${REG}/jobs-platform/applications_service:${TAG}"
+            echo "BACKEND_IMAGE_MESSAGING_CONNECTIONS_SERVICE=${REG}/jobs-platform/messaging_connections_service:${TAG}"
+            echo "BACKEND_IMAGE_ANALYTICS_SERVICE=${REG}/jobs-platform/analytics_service:${TAG}"
+            echo "BACKEND_IMAGE_AI_ORCHESTRATOR_SERVICE=${REG}/jobs-platform/ai_orchestrator_service:${TAG}"
+          } >> "$GITHUB_ENV"
+
+      - name: Render ECS task definitions
+        if: steps.pick.outputs.selection != ''
+        run: |
+          set -euo pipefail
+          export AWS_ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+          export OPENROUTER_API_KEY="${{ secrets.OPENROUTER_API_KEY }}"
+          python3 infra/ecs-ec2/render_taskdefs.py
+
+      - name: Deploy selected ECS services
+        if: steps.pick.outputs.selection != ''
+        env:
+          DEPLOY_SELECTION: ${{ steps.pick.outputs.selection }}
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          python3 infra/ecs-ec2/deploy_services.py
