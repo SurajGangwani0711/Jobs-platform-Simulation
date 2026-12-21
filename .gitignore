@@ -1,0 +1,78 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+venv/
+.venv/
+.venv-bootstrap/
+env/
+.env
+.env.aws.mysql
+!.env.example
+!.env.aws.mysql.example
+
+# ECS CI render output (local smoke tests)
+infra/ecs-ec2/ecs-taskdef.rendered.json
+infra/ecs-ec2/rendered/
+
+# Node / frontend
+node_modules/
+frontend/dist/
+frontend/.next/
+.npm/
+.yarn/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/settings.json
+.vscode/launch.json
+.idea/
+*.swp
+*.swo
+
+# Docker volumes / local data
+*.log
+*.pid
+
+# MinIO local data
+minio_data/
+
+# Kaggle CSV/zips (large local downloads)
+data/kaggle_download/
+data/kaggle/*.csv
+data/kaggle/*.zip
+data/kaggle/**/*.csv
+
+# JMeter results (raw)
+tests/jmeter/*.jtl
+tests/jmeter/results/
+
+# Terraform — never commit downloaded providers or state
+.terraform/
+*.tfstate
+*.tfstate.*
+
+# Secrets — never commit
+*.pem
+*.key
+*.p12
+secrets/
+.secrets/
+cursor-ecs-ec2-cicd-spec.md
+data/README.md
+data/kaggle/.gitkeep
